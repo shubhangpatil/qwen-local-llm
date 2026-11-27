@@ -1,0 +1,38 @@
+services:
+  ollama:
+    image: ollama/ollama:latest
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    restart: unless-stopped
+    # Uncomment the block below when deploying on a Linux/GPU host with
+    # NVIDIA Container Toolkit installed and an NVIDIA GPU with 24 GB+ VRAM.
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: all
+    #           capabilities: [gpu]
+
+  python-client:
+    build: .
+    depends_on:
+      ollama:
+        condition: service_healthy
+    environment:
+      - OLLAMA_URL=${OLLAMA_URL:-http://ollama:11434/api/chat}
+      - OLLAMA_MODEL=${OLLAMA_MODEL:?Set OLLAMA_MODEL in .env (copy .env.example to .env)}
+      - OLLAMA_TIMEOUT=${OLLAMA_TIMEOUT:-300}
+    stdin_open: true
+    tty: true
+
+volumes:
+  ollama_data:
