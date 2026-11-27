@@ -1,13 +1,65 @@
 # qwen-local-llm
 
-A minimal, self-hosted local LLM demo using **Ollama** and **Python** inside **Docker Compose**.
+A minimal, self-hosted local LLM chat client powered by **Ollama** and **Python** inside **Docker Compose**.
 
-The setup runs two containers on a shared Docker Compose network:
+The stack runs two isolated containers on a shared Docker Compose bridge network:
 
-1. **`ollama`** (`ollama/ollama:latest`) — Serves the local LLM API on port `11434` and persists downloaded model weights in a named Docker volume (`ollama_data`).
-2. **`python-client`** (`python:3.12-slim`) — Interactive terminal client built with Python's standard library only (`urllib.request`, `json`, `os`). It communicates with Ollama at `http://ollama:11434/api/chat` using the Docker Compose service name.
+- **`ollama`** (`ollama/ollama:latest`) -- Serves the local model inference API on port `11434` and persists downloaded weights in a named Docker volume (`ollama_data`).
+- **`python-client`** (`python:3.12-slim`) -- A zero-dependency interactive CLI written exclusively with the Python standard library (`urllib.request`, `json`, `os`, `sys`, `time`), running as a non-root user (`appuser`).
 
-No cloud API keys, LangChain, LlamaIndex, or web frameworks are used.
+No external Python packages, cloud API keys, or orchestration frameworks are required.
+
+---
+
+## Key Features
+
+- **Zero External Dependencies** -- Built solely on the Python 3.12 standard library.
+- **Persistent Model Storage** -- Model weights are stored in the `ollama_data` Docker volume and survive container restarts and removals.
+- **Health-Gated Startup** -- `python-client` waits on Docker Compose `service_healthy` status and additionally polls `/api/tags` before starting the chat loop.
+- **Pre-Flight Model Verification** -- Validates that the configured `OLLAMA_MODEL` tag is available locally before accepting prompts, providing exact pull instructions if missing.
+- **Multi-Turn Conversation History** -- Maintains session message context (`user` and `assistant` roles) in memory and rolls back failed turns cleanly on HTTP, network, or parsing errors.
+- **Environment-Driven Configuration** -- Model tags, API endpoints, and timeouts are configured via `.env` without editing application code.
+- **Non-Root Container Execution** -- `python-client` runs under a dedicated unprivileged `appuser` account with unbuffered stdout (`PYTHONUNBUFFERED=1`).
+
+---
+
+## Architecture
+
+Both services communicate over the default Docker Compose network using container DNS (`http://ollama:11434`), while port `11434` is also published to the host for direct API inspection if needed.
+
+```mermaid
+flowchart LR
+    User["Host Terminal (stdin / stdout)"] -->|"docker compose run --rm python-client"| Client["python-client Container (python:3.12-slim, appuser)"]
+    Client -->|"GET /api/tags (Readiness & Model Check)"| Ollama["ollama Container (ollama/ollama:latest, :11434)"]
+    Client -->|"POST /api/chat (stream: false)"| Ollama
+    Ollama <-->|"Read / Persist Model Weights"| Volume[("Docker Volume: ollama_data (/root/.ollama)")]
+    Host["Host Machine (:11434)"] -.->|"Optional Port Mapping"| Ollama
+```
+
+---
+
+## Client Execution Flow
+
+The diagram below illustrates the startup validation and interactive chat lifecycle implemented in `app.py`:
+
+```mermaid
+flowchart TD
+    Start(["Start app.py"]) --> Config["Read & Validate OLLAMA_URL, OLLAMA_MODEL, OLLAMA_TIMEOUT"]
+    Config -->|"Missing or Invalid Config"| ExitErr(["Exit with Error (Code 1)"])
+    Config -->|"Valid Config"| Poll["Poll GET /api/tags (up to 15 attempts, 2s delay)"]
+    Poll -->|"Unreachable after 15 attempts"| ExitErr
+    Poll -->|"200 OK (Model Registry)"| CheckModel{"Is OLLAMA_MODEL installed?"}
+    CheckModel -->|"No"| PrintPull["Print docker compose exec pull command"] --> ExitErr
+    CheckModel -->|"Yes"| Banner["Print Session Banner & Initialize messages[]"]
+    Banner --> Prompt["Read User Input (You:)"]
+    Prompt -->|"Empty Input"| Prompt
+    Prompt -->|"exit / EOF / Ctrl+C"| Quit(["Exit Session"])
+    Prompt -->|"Prompt Text"| AppendUser["Append user message to messages[]"]
+    AppendUser --> ChatReq["POST /api/chat (stream: false)"]
+    ChatReq -->|"HTTP / Network / Parse Error"| Rollback["Pop last user message & Print error"] --> Prompt
+    ChatReq -->|"Success"| Extract["Read message.content (fallback to message.thinking)"]
+    Extract --> AppendAsst["Print reply & Append assistant message"] --> Prompt
+```
 
 ---
 
@@ -15,145 +67,170 @@ No cloud API keys, LangChain, LlamaIndex, or web frameworks are used.
 
 ```text
 qwen-local-llm/
-├── app.py               # Interactive Python terminal client using stdlib HTTP/JSON
-├── Dockerfile           # Lightweight Python 3.12 container definition
-├── docker-compose.yml   # Defines ollama and python-client services + persistent volume
-├── .env.example         # Template for OLLAMA_MODEL, OLLAMA_URL, and OLLAMA_TIMEOUT
-├── .gitignore           # Excludes .env and Python cache files
-└── README.md            # Setup, PowerShell commands, and hardware notes
+├── app.py               # Interactive Python terminal client (stdlib HTTP/JSON)
+├── Dockerfile           # Python 3.12-slim image with non-root appuser
+├── docker-compose.yml   # Defines ollama and python-client services and ollama_data volume
+├── .env.example         # Environment variable template
+├── .gitignore           # Ignores .env, virtual environments, and Python cache artifacts
+└── README.md            # Documentation and operational guide
 ```
 
 ---
 
-## Model Configuration
+## Prerequisites
 
-- **Verified Ollama library model:** [`qwen3.8`](https://ollama.com/library/qwen3.8)
-- **Exact tag configured in `.env.example`:** `qwen3.8:27b` (default 4-bit quantization, ~18 GB download)
-- **Other available 27B tags:** `qwen3.8:27b-q4_K_M`, `qwen3.8:27b-q8_0` (~30 GB), `qwen3.8:27b-bf16` (~56 GB)
-
-The model name is **not** hardcoded across source files; it is configured via the `OLLAMA_MODEL` environment variable in `.env` (copied from `.env.example`).
-
-### How to change the model
-
-1. Edit `.env` and update `OLLAMA_MODEL`:
-   ```env
-   OLLAMA_MODEL=qwen3.8:27b-q4_K_M
-   ```
-2. Pull the new tag into the persistent Ollama volume:
-   ```powershell
-   docker compose exec ollama ollama pull qwen3.8:27b-q4_K_M
-   ```
-3. Run `docker compose run --rm python-client`.
+- **Git**
+- **Docker Engine** and **Docker Compose v2** (`docker compose`)
+  - **Windows 10/11**: Docker Desktop with the **WSL 2** backend enabled.
+  - **Linux**: Docker Engine + Docker Compose plugin (plus **NVIDIA Container Toolkit** if enabling GPU acceleration).
+  - **macOS**: Docker Desktop.
 
 ---
 
-## Windows PowerShell Commands (Docker Desktop)
+## Quick Start
 
-Open PowerShell inside the `qwen-local-llm` directory:
+### 1. Clone the Repository
 
-```powershell
+```bash
+git clone https://github.com/shubhangpatil/qwen-local-llm.git
 cd qwen-local-llm
 ```
 
-### 1. Create your `.env` file (one-time)
+### 2. Create the Environment File
+
+**Linux / macOS / Git Bash:**
+
+```bash
+cp .env.example .env
+```
+
+**Windows PowerShell:**
 
 ```powershell
 Copy-Item .env.example .env
 ```
 
-### 2. Build the Python client image
+**Windows Command Prompt (`cmd.exe`):**
 
-```powershell
-docker compose build python-client
+```bat
+copy .env.example .env
 ```
 
-### 3. Start the Ollama container
+### 3. Build and Start the Ollama Service
 
-```powershell
+```bash
+docker compose build python-client
 docker compose up -d ollama
 ```
 
-Check that the `ollama` container is `healthy` before pulling or chatting:
+Confirm the `ollama` container reports `healthy` before pulling a model:
 
-```powershell
+```bash
 docker compose ps
 ```
 
-### 4. Pull the Qwen 27B model (one-time download)
+### 4. Pull the Model (One-Time Download)
 
-This downloads `qwen3.8:27b` (~18 GB) into the persistent `ollama_data` Docker volume so it is **not** re-downloaded on future restarts:
+Pull the default model configured in `.env` into the persistent `ollama_data` volume:
 
-```powershell
+```bash
 docker compose exec ollama ollama pull qwen3.8:27b
 ```
 
 Verify the model is stored locally:
 
-```powershell
+```bash
 docker compose exec ollama ollama list
 ```
 
-### 5. Run the Python client interactively
+### 5. Run the Interactive Python Client
 
-```powershell
+```bash
 docker compose run --rm python-client
 ```
 
-Type a prompt at `You:` and press Enter. Type `exit` to quit.
+Enter prompts at `You:` and press `Enter`. Type `exit` (or press `Ctrl+C`) to end the session.
 
-### 6. Stop the containers (keeps downloaded model weights)
+---
 
-```powershell
-docker compose down
-```
+## Configuration
 
-### 7. Restart without downloading the model again
+All runtime settings are injected into `python-client` via `docker-compose.yml` from `.env`:
 
-```powershell
-docker compose up -d ollama
-docker compose run --rm python-client
-```
+| Variable | Required | Default | Description |
+| --- | --- | --- | --- |
+| `OLLAMA_MODEL` | Yes | `qwen3.8:27b` (in `.env.example`) | Exact Ollama model tag to verify and query. Compose fails fast if unset. |
+| `OLLAMA_URL` | No | `http://ollama:11434/api/chat` | Internal Docker Compose chat endpoint. Keep the `ollama` hostname rather than `localhost`. |
+| `OLLAMA_TIMEOUT` | No | `300` | HTTP request timeout in seconds (must be a positive integer). Increase if running large models on CPU. |
 
-### 8. Remove containers and delete the model volume (only when you want a full cleanup)
+### Switching Models
 
-> **Warning:** This permanently deletes the downloaded model weights (`ollama_data`), requiring another ~18 GB download next time.
+1. Update `OLLAMA_MODEL` in `.env` (for example, `qwen3.8:27b-q4_K_M` or a smaller model suitable for your system memory).
+2. Pull the selected tag into Ollama:
+   ```bash
+   docker compose exec ollama ollama pull <model-tag>
+   ```
+3. Launch the client:
+   ```bash
+   docker compose run --rm python-client
+   ```
 
-```powershell
-docker compose down -v
+---
+
+## Hardware and Model Sizing
+
+The default configuration targets [`qwen3.8:27b`](https://ollama.com/library/qwen3.8). Ensure your host meets the memory requirements for the selected quantization:
+
+| Model Tag | Approximate Download Size | Estimated Memory Required (Weights + KV Cache) |
+| --- | --- | --- |
+| `qwen3.8:27b` (default 4-bit / `Q4_K_M`) | ~18 GB | ~16-19 GB for weights alone; 24 GB VRAM recommended |
+| `qwen3.8:27b-q8_0` (8-bit) | ~30-31 GB | ~32-36+ GB VRAM/RAM |
+| `qwen3.8:27b-bf16` (16-bit) | ~56 GB | ~60+ GB VRAM/RAM |
+
+### Hardware Notes
+
+- **Consumer Laptops (4-8 GB VRAM, 16 GB RAM)**: A 27B parameter model will not fit in laptop VRAM and will typically fail with out-of-memory errors on 16 GB RAM systems. On 32 GB+ RAM systems, CPU offloading is possible but noticeably slow; consider increasing `OLLAMA_TIMEOUT` in `.env` or configuring a smaller model tag.
+- **Windows WSL 2 Memory Limits**: If running CPU inference via Docker Desktop on Windows, verify that `%UserProfile%\.wslconfig` allocates sufficient memory to WSL 2.
+- **Dedicated GPU Servers**: On Linux hosts with a 24 GB+ VRAM NVIDIA GPU (such as RTX 3090, RTX 4090, L4, A10G, or A100) and the NVIDIA Container Toolkit installed, uncomment the `deploy:` block in `docker-compose.yml` to expose the GPU to the `ollama` container:
+
+```yaml
+deploy:
+  resources:
+    reservations:
+      devices:
+        - driver: nvidia
+          count: all
+          capabilities: [gpu]
 ```
 
 ---
 
-## Hardware Considerations (ASUS TUF Gaming F15 / Windows 11)
+## Operations and Troubleshooting
 
-Do not assume a laptop has sufficient GPU VRAM or system RAM for a **27B** dense model:
+### Restart Without Re-Downloading Models
 
-| Tag / Quantization | Approximate Download Size | Estimated Memory Needed (Weights + Runtime/KV Cache) |
-| --- | --- | --- |
-| `qwen3.8:27b` (default 4-bit / `Q4_K_M`) | ~18 GB | **~16–19 GB** for weights alone; **24 GB VRAM** recommended for smooth GPU inference with context |
-| `qwen3.8:27b-q8_0` (8-bit) | ~30–31 GB | **~32–36+ GB** VRAM/RAM |
-| `qwen3.8:27b-bf16` (16-bit) | ~56 GB | **~60+ GB** VRAM/RAM |
+Because model weights live in the `ollama_data` volume, stopping and restarting containers does not trigger a new download:
 
-### What this means on an ASUS TUF Gaming F15
+```bash
+docker compose down
+docker compose up -d ollama
+docker compose run --rm python-client
+```
 
-- Most ASUS TUF Gaming F15 configurations ship with laptop GPUs having **4 GB, 6 GB, or 8 GB VRAM** and **16 GB or 32 GB** of system RAM.
-- Because `qwen3.8:27b` requires ~18 GB just for the 4-bit model weights, it **will not fit inside typical laptop VRAM**.
-- On a **16 GB RAM** laptop, loading `qwen3.8:27b` will typically fail due to out-of-memory errors.
-- On a **32 GB+ RAM** laptop, Ollama may partially or fully offload the model to system RAM/CPU, which will run **very slowly** (often seconds per token).
-- Also ensure Docker Desktop on Windows (WSL2 backend) has enough memory allocated in `%UserProfile%\.wslconfig` if testing on CPU/RAM.
+### Inspect Container Logs
 
-### Running on a Suitable GPU Server with the Same Docker Configuration
+If `ollama` fails its healthcheck or returns an HTTP 500 memory error:
 
-To demonstrate or run `qwen3.8:27b` at fast interactive speeds using this exact project:
+```bash
+docker compose logs ollama
+```
 
-1. Provision a Linux server or cloud VM with a **24 GB+ VRAM NVIDIA GPU** (e.g., RTX 3090, RTX 4090, L4, A10G, or A100) and at least 32 GB system RAM.
-2. Install Docker Engine, Docker Compose, and the **NVIDIA Container Toolkit** (`nvidia-ctk`).
-3. Copy the `qwen-local-llm` folder to the server and create `.env` (`cp .env.example .env`).
-4. In `docker-compose.yml`, uncomment the `deploy:` NVIDIA GPU reservation block under the `ollama` service.
-5. Run the exact same workflow:
-   ```bash
-   docker compose build python-client
-   docker compose up -d ollama
-   docker compose exec ollama ollama pull qwen3.8:27b
-   docker compose run --rm python-client
-   ```
+### Full Cleanup (Removes Downloaded Models)
+
+To remove all containers, networks, and the persistent `ollama_data` volume:
+
+```bash
+docker compose down -v
+```
+
+> **Warning:** Adding `-v` permanently deletes all downloaded model weights stored in `ollama_data`.
